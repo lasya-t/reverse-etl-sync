@@ -63,7 +63,9 @@ def create_app(state: CRMState) -> FastAPI:
             return JSONResponse({"error": f"at most {MAX_BATCH} records"}, status_code=413)
         results = []
         for rec in body["records"]:
-            if "@" not in (rec.get("email") or ""):
+            # a partial update (such as an archive marker) may leave the email out; only check it when present
+            new = rec["external_id"] not in state.contacts
+            if (new or "email" in rec) and "@" not in (rec.get("email") or ""):
                 results.append({"external_id": rec["external_id"], "status": "error", "error": "invalid email"})
                 continue
             state.contacts[rec["external_id"]] = {**state.contacts.get(rec["external_id"], {}), **rec}
