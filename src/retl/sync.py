@@ -73,17 +73,21 @@ class Client:
 def init_state(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("create table if not exists sync_state (external_id varchar primary key, row_hash varchar, "
                 "archived boolean, synced_at timestamp)")
-    con.execute("create table if not exists dead_letter (external_id varchar, error varchar, seen_at timestamp)")
+    con.execute("create table if not exists dead_letter (external_id varchar primary key, row_hash varchar, "
+                "error varchar, seen_at timestamp)")
     con.execute("create table if not exists events_sent (batch_key varchar primary key, sent_at timestamp)")
 
 
 def plan(con: duckdb.DuckDBPyConnection, source: pd.DataFrame, full: bool = False) -> list[dict]:
     """Payloads to send: new or changed rows, plus archive markers for rows that left the warehouse."""
     state = dict(con.execute("select external_id, row_hash from sync_state where not archived").fetchall())
+    # a row the CRM refused is not resent until it changes; resending it daily would only fail again
+    refused = dict(con.execute("select external_id, row_hash from dead_letter").fetchall())
     out = []
     for row in source.to_dict("records"):
         p = mapping(row)
-        if full or state.get(p["external_id"]) != row_hash(p):
+        h = row_hash(p)
+        if full or (state.get(p["external_id"]) != h and refused.get(p["external_id"]) != h):
             out.append(p)
     current = set(source.customer_id)
     out += [{"external_id": k, "archived": True} for k in state if k not in current]
@@ -105,10 +109,13 @@ def sync_contacts(con, client: Client, source: pd.DataFrame, full: bool = False,
         bad = [(r["external_id"], r["error"]) for r in res["results"] if r["status"] != "ok"]
         client.stats.rejected += len(bad)
         # state is written per batch, so a crash loses at most one batch of progress
-        con.executemany("insert or replace into sync_state values (?, ?, ?, now())",
-                        [(k, row_hash(by_id[k]), bool(by_id[k].get("archived"))) for k in ok])
+        done = pd.DataFrame({"k": ok, "h": [row_hash(by_id[k]) for k in ok],
+                             "a": [bool(by_id[k].get("archived")) for k in ok]})
+        con.execute("insert or replace into sync_state select k, h, a, now() from done")
         if bad:
-            con.executemany("insert into dead_letter values (?, ?, now())", bad)
+            rej = pd.DataFrame({"k": [k for k, _ in bad], "h": [row_hash(by_id[k]) for k, _ in bad],
+                                "e": [e for _, e in bad]})
+            con.execute("insert or replace into dead_letter select k, h, e, now() from rej")
     client.stats.extra["planned"] = len(todo)
     return client.stats
 
